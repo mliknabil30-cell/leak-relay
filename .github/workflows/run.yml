@@ -1,0 +1,43 @@
+name: relay
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      FORM_URL: ${{ secrets.FORM_URL }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      DEFAULT_PHONE: ${{ secrets.DEFAULT_PHONE }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: هل توجد رسائل جديدة؟
+        id: check
+        run: |
+          n=$(curl -s "https://api.telegram.org/bot${TELEGRAM_TOKEN}/getUpdates?timeout=0" | python3 -c "import sys,json;print(len(json.load(sys.stdin).get('result',[])))" 2>/dev/null || echo 0)
+          echo "pending=$n" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.pending != '0'
+        with:
+          node-version: 20
+
+      - name: تثبيت
+        if: steps.check.outputs.pending != '0'
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+
+      - name: تشغيل الوسيط
+        if: steps.check.outputs.pending != '0'
+        run: node bot.cjs
