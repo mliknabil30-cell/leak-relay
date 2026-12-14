@@ -7,7 +7,7 @@ const TOKEN = env.TELEGRAM_TOKEN;
 const OWNER = String(env.TELEGRAM_CHAT_ID || '');
 const FORM_URL = env.FORM_URL;
 const GEMINI_KEY = env.GEMINI_API_KEY;
-const GEMINI_MODEL = env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_MODEL = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const DEFAULT_PHONE = env.DEFAULT_PHONE || '';
 
 const DELEGATIONS = [
