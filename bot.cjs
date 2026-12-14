@@ -14,12 +14,14 @@ const DELEGATIONS = [
   'صفاقس المدينة', 'صفاقس الجنوبية', 'طينة', 'عقارب',
   'الغريبة', 'بئر علي بن خليفة', 'الصخيرة', 'المحرس',
 ];
+// المفتاح -> جزء من نص الخيار في القائمة (للمطابقة)
 const LEAK_TYPES = {
   tuyau: { match: 'بالأنبوب', label: 'تسرب بالأنبوب' },
   canalisation: { match: 'بالقناة', label: 'تسرب بالقناة' },
   coffret: { match: 'بصندوق العداد', label: 'تسرب بصندوق العداد' },
 };
 
+// ---------- أدوات مساعدة ----------
 const AR_DIGITS = '٠١٢٣٤٥٦٧٨٩';
 function toLatinDigits(s) {
   return String(s || '').replace(/[٠-٩]/g, (d) => AR_DIGITS.indexOf(d));
@@ -39,6 +41,7 @@ function clean(s) {
   return t || null;
 }
 
+// ---------- تيليغرام ----------
 async function tg(method, body) {
   const r = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, {
     method: 'POST',
@@ -57,6 +60,7 @@ async function sendPhoto(chat_id, buf, caption) {
   await fetch(`https://api.telegram.org/bot${TOKEN}/sendPhoto`, { method: 'POST', body: fd });
 }
 
+// ---------- Gemini ----------
 async function extract(text) {
   const prompt = `أنت تستخرج بيانات بلاغ تسرب مياه من رسالة واتساب (بالدارجة التونسية أو العربية أو الفرنسية).
 أرجع JSON فقط بهذه الحقول، وضع null لأي حقل غير مذكور صراحة. لا تخمّن ولا تخترع قيماً.
@@ -93,6 +97,17 @@ async function extract(text) {
   throw new Error('Gemini غير متاح الآن (حدّ الاستعمال أو خلل مؤقت)');
 }
 
+// ---------- التحقق ----------
+function buildNotes(d, short) {
+  const parts = [];
+  if (d.usedDefault) parts.push('الرقم الأصلي غير متوفر (رقم افتراضي)');
+  if (!short) {
+    if (d.notes) parts.push(d.notes);
+    parts.push('الرسالة الأصلية: ' + String(d.original || '').replace(/\s+/g, ' ').slice(0, 120));
+  }
+  return parts.join(' | ').slice(0, short ? 100 : 300);
+}
+
 function validate(raw, originalText) {
   const d = {
     meter: normMeter(raw.meter),
@@ -115,15 +130,13 @@ function validate(raw, originalText) {
       usedDefault = true;
     } else missing.push('رقم الهاتف');
   }
-  const parts = [];
-  if (usedDefault) parts.push('الرقم الأصلي غير متوفر (رقم افتراضي)');
-  if (d.notes) parts.push(d.notes);
-  parts.push('الرسالة الأصلية: ' + originalText.replace(/\s+/g, ' ').slice(0, 250));
-  d.notesFinal = parts.join(' | ').slice(0, 500);
   d.usedDefault = usedDefault;
+  d.original = originalText;
+  d.notesFinal = buildNotes(d, false);
   return { d, missing };
 }
 
+// ---------- تعبئة النموذج ----------
 async function findFormFrame(page) {
   for (let i = 0; i < 40; i++) {
     for (const f of page.frames()) {
@@ -150,7 +163,14 @@ async function selectContaining(f, text) {
   throw new Error('لم أجد الخيار في القوائم: ' + text);
 }
 
-async function fillForm(f, d) {
+async function put(loc, val, slow) {
+  await loc.click();
+  if (slow) await loc.pressSequentially(val, { delay: 60 });
+  else await loc.fill(val);
+  await loc.evaluate((el) => el.blur());
+}
+
+async function fillForm(f, d, slow) {
   const byPh = async (ph, tag) => {
     const l = f.locator(`${tag}[placeholder*="${ph}"]`);
     return (await l.count()) ? l.first() : null;
@@ -172,52 +192,68 @@ async function fillForm(f, d) {
   }
   const place = (await byPh('الحي', 'textarea')) || textareas.nth(0);
   const notes = (await byPh('أي معلومة', 'textarea')) || textareas.nth(1);
+  const gap = () => f.page().waitForTimeout(slow ? 700 : 150);
 
-  await meter.fill(d.meter);
-  await selectContaining(f, d.delegation);
-  await selectContaining(f, LEAK_TYPES[d.leak].match);
-  await place.fill(d.place);
-  await phone.fill(d.phone);
-  if (d.name && nameBox) await nameBox.fill(d.name);
-  await notes.fill(d.notesFinal);
+  await put(meter, d.meter, slow); await gap();
+  await selectContaining(f, d.delegation); await gap();
+  await selectContaining(f, LEAK_TYPES[d.leak].match); await gap();
+  await put(place, d.place, slow); await gap();
+  await put(phone, d.phone, slow); await gap();
+  if (d.name && nameBox) { await put(nameBox, d.name, slow); await gap(); }
+  if (d.notesFinal) await put(notes, d.notesFinal, false);
 }
 
-async function submitReport(d, chatId) {
+async function attempt(d, short, slow) {
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 420, height: 1400 } });
   try {
     await page.goto(FORM_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
     const f = await findFormFrame(page);
-    await fillForm(f, d);
+    await page.waitForTimeout(slow ? 6000 : 3000);
+    await fillForm(f, { ...d, notesFinal: buildNotes(d, short) }, slow);
+    await page.waitForTimeout(slow ? 4000 : 2000);
     await f.locator('button', { hasText: 'إرسال الإعلام' }).first().click();
     await page.waitForTimeout(9000);
     let text = '';
+    let formGone = false;
     try {
-      const f2 = await findFormFrame(page).catch(() => f);
-      text = (await f2.locator('body').innerText()).replace(/\s+/g, ' ').trim();
+      const f2 = await findFormFrame(page).catch(() => null);
+      if (!f2) formGone = true;
+      else {
+        text = (await f2.locator('body').innerText()).replace(/\s+/g, ' ').trim();
+        const m = f2.locator('input:visible').first();
+        formGone = !(await m.count()) || (await m.inputValue()) === '';
+      }
     } catch (_) {}
-    const ok = /تم|شكر|نجاح|رقم (الإعلام|البلاغ)|Succ|enregistr/i.test(text) &&
-      !/خطأ|يرجى|مطلوب|غير صالح/.test(text.slice(0, 300));
-    if (!ok) {
-      const shot = await page.screenshot({ fullPage: true });
-      await sendPhoto(chatId, shot, 'لم أتأكد من نجاح الإرسال. هذه الصفحة بعد الضغط على إرسال، راجعها.');
-    }
-    return { ok, text: text.slice(0, 400) };
-  } catch (e) {
-    try {
-      const shot = await page.screenshot({ fullPage: true });
-      await sendPhoto(chatId, shot, 'فشل التسجيل: ' + String(e.message).slice(0, 200));
-    } catch (_) {}
-    throw e;
+    const rejected = /يرجى التثبت|غير صالح|حدث خطأ/.test(text);
+    const ok = !rejected && (formGone || /تم تسجيل|تم إرسال|شكر|نجاح|Succ|enregistr/i.test(text));
+    const shot = ok ? null : await page.screenshot({ fullPage: true });
+    return { ok, rejected, text: text.slice(0, 400), shot };
   } finally {
     await browser.close();
   }
 }
 
+async function submitReport(d, chatId) {
+  // المحاولة 1: عادية. إن رفضها النموذج صراحةً: محاولة 2 بملاحظات قصيرة وتعبئة بطيئة.
+  let res = await attempt(d, false, false);
+  let mode = 'عادي';
+  if (res.rejected) {
+    res = await attempt(d, true, true);
+    mode = 'ملاحظات قصيرة + تعبئة بطيئة';
+  }
+  if (!res.ok && res.shot) {
+    await sendPhoto(chatId, res.shot, 'لم أتأكد من نجاح الإرسال. هذه الصفحة بعد الضغط على إرسال، راجعها.');
+  }
+  return { ok: res.ok, text: res.ok ? '' : res.text, mode };
+}
+
+// ---------- التشغيل ----------
 async function main() {
   const upd = await tg('getUpdates', { timeout: 0, allowed_updates: ['message'] });
   const updates = upd.result || [];
   if (!updates.length) return console.log('لا رسائل جديدة');
+  // نؤكد الاستلام أولاً حتى لا يُسجَّل البلاغ مرتين إن تعطّل شيء لاحقاً
   const maxId = Math.max(...updates.map((u) => u.update_id));
   await tg('getUpdates', { offset: maxId + 1, timeout: 0 });
   console.log('رسائل واردة:', updates.length);
@@ -252,17 +288,17 @@ async function main() {
       const res = await submitReport(d, chatId);
       await say(
         chatId,
-        (res.ok ? 'تم التسجيل ✅' : 'أُرسل لكن لم أتأكد ⚠️') +
+        (res.ok ? 'تم التسجيل ✅' : 'لم أتأكد من التسجيل ⚠️ راجع الجدول قبل إعادة الإرسال') +
           `\nعداد ${d.meter} | ${d.delegation} | ${LEAK_TYPES[d.leak].label}\n${d.place}` +
           (d.usedDefault ? '\n(سُجّل الرقم الافتراضي)' : '') +
-          (res.text ? '\n\nرد الصفحة: ' + res.text : '')
+          (res.ok ? '\n(طريقة: ' + res.mode + ')' : res.text ? '\n\nرد الصفحة: ' + res.text : '')
       );
     } catch (e) {
-      console.log('خطأ:', e.message);
+      console.log('خطأ:', e.message); // لا نطبع محتوى الرسائل (السجل علني في مستودع عام)
       await say(chatId, 'تعذّر التسجيل: ' + String(e.message).slice(0, 300) + '\nأعد إرسال الرسالة لاحقاً.');
     }
   }
 }
 
-module.exports = { validate, normPhone, normMeter, fillForm, findFormFrame, DELEGATIONS };
+module.exports = { submitReport, validate, normPhone, normMeter, fillForm, findFormFrame, DELEGATIONS };
 if (require.main === module) main().catch((e) => { console.error('فشل عام:', e.message); process.exit(1); });
