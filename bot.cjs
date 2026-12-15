@@ -9,6 +9,9 @@ const FORM_URL = env.FORM_URL;
 const GEMINI_KEY = env.GEMINI_API_KEY;
 const GEMINI_MODEL = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const DEFAULT_PHONE = env.DEFAULT_PHONE || '';
+const DEF_DELEGATION = env.DEFAULT_DELEGATION || '';
+const DEF_LEAK = env.DEFAULT_LEAK || '';
+const DEF_METER = env.DEFAULT_METER || '';
 
 const DELEGATIONS = [
   'صفاقس المدينة', 'صفاقس الجنوبية', 'طينة', 'عقارب',
@@ -65,7 +68,10 @@ async function extract(text) {
   const prompt = `أنت تستخرج بيانات بلاغ تسرب مياه من رسالة واتساب (بالدارجة التونسية أو العربية أو الفرنسية).
 أرجع JSON فقط بهذه الحقول، وضع null لأي حقل غير مذكور صراحة. لا تخمّن ولا تخترع قيماً.
 - meter: رقم العداد (أرقام فقط) أو null
-- delegation: واحدة حرفياً من ${JSON.stringify(DELEGATIONS)} أو null إن لم تُذكر أو لم تطابق بوضوح
+- delegation: واحدة حرفياً من ${JSON.stringify(DELEGATIONS)}. ضعها إن ذُكرت صراحة. وإن لم تُذكر لكن الحي أو الشارع معروف بوضوح تام أنه يتبع واحدة منها فضعها وضع delegation_inferred=true. وإلا null
+- delegation_inferred: true أو false
+- km: رقم النقطة الكيلومترية للطريق إن ذُكر (مثل «الكلم 5» أو «كلم 5» فتكون 5) أو null. لا تضع مسافة بعيدة عن معلم
+- in_gabes: true إن كان العنوان يدل بوضوح على مدينة أو ولاية قابس (وليس «طريق قابس» فقط)، وإلا false
 - leak_type: "tuyau" (تسرب بأنبوب) أو "canalisation" (تسرب بالقناة/canalisation) أو "coffret" (تسرب بصندوق العداد/coffret compteur) أو null
 - place: مكان التسرب (الحي، الشارع، علامة قريبة) كما ورد أو null
 - phone: رقم هاتف صاحب البلاغ (8 أرقام) أو null
@@ -97,27 +103,157 @@ async function extract(text) {
   throw new Error('Gemini غير متاح الآن (حدّ الاستعمال أو خلل مؤقت)');
 }
 
+// ---------- قواعد المعتمديات ----------
+// الحد الأدنى للنقطة الكيلومترية؛ أقل منه = لا تتبع الإقليم
+const MIN_KM = { 'صفاقس الجنوبية': 4, 'طينة': 3 };
+// kw: الكلمة (تُهمل «ال» في أولها)، road: يُشترط ظهور كلمة «طريق» قبلها، needAl: تُشترط «ال»
+const AREA_RULES = {
+  'صفاقس الجنوبية': [
+    { kw: 'بوزيان' }, { kw: 'قرمدة' }, { kw: 'طبلبي' }, { kw: 'العين', needAl: true },
+    { kw: 'الأفران' }, { kw: 'القائد محمد' }, { kw: 'منزل شاكر', road: true }, { kw: 'هنزل شاكر', road: true },
+  ],
+  'طينة': [
+    { kw: 'المطار', road: true }, { kw: 'الحاجب', road: true }, { kw: 'قابس', road: true },
+    { kw: 'سكرة' }, { kw: 'المحارزة' }, { kw: 'طينة', road: true },
+    { kw: 'سيدي سالم', road: true },
+    { kw: 'حي الهواء' }, { kw: 'البدراني' }, { kw: 'المعز' }, { kw: 'زنقة الجامع' },
+  ],
+};
+// ذِكر اسم المعتمدية نفسه في النص
+const NAME_WORDS = {
+  'صفاقس المدينة': ['صفاقس المدينة'],
+  'طينة': ['طينة'],
+  'عقارب': ['عقارب'],
+  'الغريبة': ['الغريبة'],
+  'بئر علي بن خليفة': ['بئر علي بن خليفة', 'بئر علي'],
+  'الصخيرة': ['الصخيرة'],
+  'المحرس': ['المحرس'],
+};
+
+function norm(s) {
+  return toLatinDigits(String(s || '')).toLowerCase()
+    .replace(/[ً-ٰٟـ]/g, '')
+    .replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
+    .replace(/ئ/g, 'ي').replace(/ؤ/g, 'و');
+}
+const AR = '\\u0621-\\u064A';
+function wordRe(kw, o = {}) {
+  const k = norm(kw).replace(/^ال/, '').replace(/\s+/g, '\\s+');
+  const core = (o.needAl ? 'ال' : '(?:ال)?') + k;
+  const pre = o.road ? '(?:الطريق|طريق|ط\\.|route|rte)\\s*' : o.plain ? '' : '[وبلفك]?';
+  const lb = o.noRoadBefore ? '(?<!طريق\\s*)' : '';
+  return new RegExp(`(?<![${AR}])${lb}${pre}${core}(?:(?![${AR}])|(?=كلم|كيلومتر))`, 'i');
+}
+const KM_WORDS = { الثاني: 2, الثالث: 3, الرابع: 4, الخامس: 5, السادس: 6, السابع: 7, الثامن: 8, التاسع: 9, العاشر: 10,
+  اثنان: 2, ثلاثه: 3, اربعه: 4, خمسه: 5, سته: 6, سبعه: 7, ثمانيه: 8, تسعه: 9, عشره: 10 };
+function extractKm(text) {
+  const t = norm(text);
+  const KM = `(?:(?<![${AR}])(?:الكلم|الكم|كم|الكيلومتر|كيلو|km|pk)|كلم|كيلومتر)`;
+  const m = t.match(new RegExp(`${KM}\\s*\\.?\\s*(?:رقم\\s*)?(\\d{1,3}(?:[.,]\\d+)?)`, 'i'));
+  if (m) return parseFloat(m[1].replace(',', '.'));
+  const w = t.match(new RegExp(`${KM}\\s*(?:ال)?(${Object.keys(KM_WORDS).map((k) => k.replace(/^ال/, '')).join('|')})(?![${AR}])`));
+  if (w) {
+    const key = Object.keys(KM_WORDS).find((k) => k.replace(/^ال/, '') === w[1]);
+    return KM_WORDS[key];
+  }
+  return null;
+}
+
+// يُرجع { delegation, notes[], reject }
+function resolveDelegation(raw, text) {
+  let t = norm(text);
+  const tagRe = /صفاقس\s*الجنوب(?:يه)?/;
+  const hasTag = tagRe.test(t);
+  t = t.replace(tagRe, ' ');
+  const notes = [];
+
+  // قابس: «طريق قابس» طريق تتبع طينة، أما مدينة قابس فخطأ
+  const gabesWord = wordRe('قابس').test(t);
+  const gabesRoad = wordRe('قابس', { road: true }).test(t);
+  const gabesExplicit = /(مدينه|ولايه)\s*قابس/.test(t) || (/gab[eè]s/i.test(t) && !/طريق\s*قابس/.test(t));
+  if (gabesExplicit || (gabesWord && !gabesRoad) || raw.in_gabes === true) {
+    return { delegation: null, notes, reject: 'يبدو أن العنوان في مدينة قابس وليس في إقليمنا (خطأ في وصول البلاغ)' };
+  }
+
+  const cands = {};
+  const add = (d, pts, why, kind) => {
+    cands[d] = cands[d] || { score: 0, rule: 0, hits: [], explicit: false, inferred: false };
+    cands[d].score += pts;
+    if (kind === 'rule') { cands[d].rule += pts; cands[d].hits.push(why); }
+    if (kind === 'explicit') cands[d].explicit = true;
+    if (kind === 'inferred') cands[d].inferred = true;
+  };
+  for (const [d, rules] of Object.entries(AREA_RULES)) {
+    for (const r of rules) if (wordRe(r.kw, r).test(t)) add(d, 2, (r.road ? 'طريق ' : '') + r.kw, 'rule');
+  }
+  for (const [d, words] of Object.entries(NAME_WORDS)) {
+    if (words.some((w) => wordRe(w, { noRoadBefore: true }).test(t))) add(d, 3, d, 'explicit');
+  }
+  if (DELEGATIONS.includes(raw.delegation) && !(cands[raw.delegation] && cands[raw.delegation].explicit)) {
+    if (raw.delegation_inferred) add(raw.delegation, 1, raw.delegation, 'inferred');
+    else add(raw.delegation, 3, raw.delegation, 'explicit');
+  }
+
+  const km = extractKm(text) ?? (Number.isFinite(Number(raw.km)) && raw.km !== null ? Number(raw.km) : null);
+  const outOfRegion = [];
+  for (const [d, c] of Object.entries({ ...cands })) {
+    if (c.rule > 0 && MIN_KM[d] != null && km !== null && km < MIN_KM[d]) {
+      c.score -= c.rule;
+      c.failKm = true;
+      if (c.score <= 0) {
+        outOfRegion.push(`${c.hits.join('، ')} عند الكلم ${km} (الحد ${MIN_KM[d]})`);
+        delete cands[d];
+      } else notes.push(`الكلم ${km} أقل من ${MIN_KM[d]} لكن ${d} مذكورة صراحة`);
+    }
+  }
+  const list = Object.entries(cands).sort((x, y) => y[1].score - x[1].score || y[1].rule - x[1].rule);
+  if (!list.length) {
+    if (outOfRegion.length) return { delegation: null, notes, reject: 'لا تتبع الإقليم: ' + outOfRegion.join(' | ') };
+    if (hasTag) return { delegation: 'صفاقس الجنوبية', notes: [...notes, 'من وسم «صفاقس الجنوبية» في العنوان'] };
+    return { delegation: null, notes };
+  }
+  const [top, c] = list[0];
+  if (list.length > 1) notes.push(`تعارض: رُجّحت ${top} على ${list.slice(1).map((x) => x[0]).join('، ')}`);
+  if (c.rule > 0 && !c.explicit) {
+    notes.push(`المعتمدية مستنتجة من ${c.hits.join('، ')}` + (km !== null ? ` (كلم ${km})` : ' — الكلم غير مذكور'));
+  } else if (c.rule > 0 && km === null && MIN_KM[top] != null) {
+    notes.push('الكلم غير مذكور');
+  }
+  if (c.inferred && !c.explicit && c.rule === 0) notes.push('معتمدية مستنتجة (Gemini)');
+  return { delegation: top, notes };
+}
+
 // ---------- التحقق ----------
 function buildNotes(d, short) {
   const parts = [];
+  if (d.areaNotes && d.areaNotes.length) parts.push(d.areaNotes.join('؛ '));
+  if (d.defaults && d.defaults.length) parts.push('قيم افتراضية: ' + d.defaults.join('، '));
   if (d.usedDefault) parts.push('الرقم الأصلي غير متوفر (رقم افتراضي)');
   if (!short) {
     if (d.notes) parts.push(d.notes);
     parts.push('الرسالة الأصلية: ' + String(d.original || '').replace(/\s+/g, ' ').slice(0, 120));
   }
-  return parts.join(' | ').slice(0, short ? 100 : 300);
+  return parts.join(' | ').slice(0, short ? 160 : 300);
 }
 
-function validate(raw, originalText) {
+function validate(raw, originalText, areaText) {
+  const area = resolveDelegation(raw, areaText === undefined ? originalText : areaText);
+  if (area.reject) return { d: {}, missing: [], reject: area.reject };
   const d = {
     meter: normMeter(raw.meter),
-    delegation: DELEGATIONS.includes(raw.delegation) ? raw.delegation : null,
+    delegation: area.delegation,
     leak: LEAK_TYPES[raw.leak_type] ? raw.leak_type : null,
     place: clean(raw.place),
     phone: normPhone(raw.phone),
     name: clean(raw.name),
     notes: clean(raw.notes),
+    areaNotes: area.notes,
   };
+  const defaults = [];
+  if (!d.meter && normMeter(DEF_METER)) { d.meter = normMeter(DEF_METER); defaults.push('رقم العداد'); }
+  if (!d.delegation && DELEGATIONS.includes(DEF_DELEGATION)) { d.delegation = DEF_DELEGATION; defaults.push('المعتمدية'); }
+  if (!d.leak && LEAK_TYPES[DEF_LEAK]) { d.leak = DEF_LEAK; defaults.push('نوع التسرب'); }
+  d.defaults = defaults;
   const missing = [];
   if (!d.meter) missing.push('رقم العداد');
   if (!d.delegation) missing.push('المعتمدية');
@@ -249,6 +385,86 @@ async function submitReport(d, chatId) {
 }
 
 // ---------- التشغيل ----------
+// ---------- الرسائل المهيكلة (خلية الاستمرار) ----------
+function splitBlocks(text) {
+  const parts = text
+    .split(/^(?=[‎‏]*(?:\[[^\]\n]*\][^\n]*?)?من خلية ال[إا]ستمرار)/m)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  return parts.length ? parts : [text];
+}
+
+function parseStructured(block) {
+  if (!/^\s*العنوان\s*:/m.test(block) || !/^\s*الموضوع\s*:/m.test(block)) return null;
+  const f = (names) => {
+    for (const n of names) {
+      const m = block.match(new RegExp('^\\s*' + n + '\\s*:[ \\t]*(.*)$', 'm'));
+      if (m) return m[1].trim();
+    }
+    return '';
+  };
+  const count = (n) => (block.match(new RegExp('^\\s*' + n + '\\s*:', 'gm')) || []).length;
+  const subject = f(['الموضوع']);
+  const address = f(['العنوان']);
+  const petition = f(['رقم العريضة']);
+  const leak = /العداد/.test(subject) ? 'coffret' : /قناة|قناه|canalisation/i.test(subject) ? 'canalisation' : 'tuyau';
+  return {
+    malformed: count('الموضوع') > 1 || count('العنوان') > 1,
+    reminder: /تذكير/.test(block),
+    isLeak: /تسرب/.test(subject),
+    subject, address, petition,
+    raw: {
+      meter: f(['عقد الاشتراك']), leak_type: leak, place: address.slice(0, 200),
+      phone: f(['رقم الهاتف', 'الهاتف']), name: null, notes: null,
+    },
+    original: (petition ? 'عريضة ' + petition + ' | ' : '') + 'العنوان: ' + address,
+  };
+}
+
+async function handleBlock(chatId, text, seen) {
+  try {
+    let result;
+    let tag = '«' + text.replace(/\s+/g, ' ').slice(0, 80) + '»';
+    const sm = parseStructured(text);
+    if (sm) {
+      tag = '«' + (sm.address || sm.subject).slice(0, 80) + '»';
+      if (sm.malformed) return say(chatId, 'لم يُسجَّل: رسالة مدمجة أو مشوّهة (فيها أكثر من بلاغ). أعد تحويل كل بلاغ وحده.\n' + tag);
+      if (sm.reminder) return say(chatId, 'تذكير لبلاغ سابق، لم يُسجَّل.\n' + tag);
+      if (!sm.isLeak) return say(chatId, 'ليس بلاغ تسرب (الموضوع: ' + sm.subject + ')، لم يُسجَّل.\n' + tag);
+      let raw = sm.raw;
+      const first = resolveDelegation(raw, sm.address);
+      if (!first.delegation && !first.reject) {
+        try {
+          const g = await extract(sm.address);
+          raw = { ...raw, delegation: g.delegation, delegation_inferred: g.delegation_inferred, km: g.km, in_gabes: g.in_gabes };
+        } catch (e) { console.log('تعذر استنتاج المعتمدية:', e.message); }
+      }
+      result = validate(raw, sm.original, sm.address);
+    } else {
+      result = validate(await extract(text), text);
+    }
+    const { d, missing, reject } = result;
+    if (reject) return say(chatId, 'لم يُسجَّل البلاغ.\n' + reject + '\n\n' + tag);
+    if (missing.length) return say(chatId, 'لم يُسجَّل البلاغ. ينقص: ' + missing.join('، ') + '\n\n' + tag);
+    const key = d.meter + '|' + d.place;
+    if (seen.has(key)) return say(chatId, 'تجاهلت بلاغاً مكرراً في نفس الدفعة: عداد ' + d.meter + '\n' + tag);
+    seen.add(key);
+    const res = await submitReport(d, chatId);
+    await say(
+      chatId,
+      (res.ok ? 'تم التسجيل ✅' : 'لم أتأكد من التسجيل ⚠️ راجع الجدول قبل إعادة الإرسال') +
+        `\nعداد ${d.meter} | ${d.delegation} | ${LEAK_TYPES[d.leak].label}\n${d.place}` +
+        (d.usedDefault ? '\n(سُجّل الرقم الافتراضي)' : '') +
+        (d.defaults && d.defaults.length ? '\n⚠️ قيم افتراضية: ' + d.defaults.join('، ') : '') +
+        (d.areaNotes && d.areaNotes.length ? '\n📍 ' + d.areaNotes.join('؛ ') : '') +
+        (res.ok ? '\n(طريقة: ' + res.mode + ')' : res.text ? '\n\nرد الصفحة: ' + res.text : '')
+    );
+  } catch (e) {
+    console.log('خطأ:', e.message); // لا نطبع محتوى الرسائل (السجل علني في مستودع عام)
+    await say(chatId, 'تعذّر التسجيل: ' + String(e.message).slice(0, 300) + '\nأعد إرسال الرسالة لاحقاً.');
+  }
+}
+
 async function main() {
   const upd = await tg('getUpdates', { timeout: 0, allowed_updates: ['message'] });
   const updates = upd.result || [];
@@ -273,32 +489,11 @@ async function main() {
       await say(chatId, 'حوّل إليّ رسالة البلاغ من واتساب وسأسجلها.');
       continue;
     }
-    try {
-      const { d, missing } = validate(await extract(text), text);
-      if (missing.length) {
-        await say(chatId, 'لم يُسجَّل البلاغ. ينقص: ' + missing.join('، ') + '\n\n«' + text.slice(0, 150) + '»');
-        continue;
-      }
-      const key = d.meter + '|' + d.place;
-      if (seen.has(key)) {
-        await say(chatId, 'تجاهلت بلاغاً مكرراً في نفس الدفعة (نفس العداد والمكان): عداد ' + d.meter);
-        continue;
-      }
-      seen.add(key);
-      const res = await submitReport(d, chatId);
-      await say(
-        chatId,
-        (res.ok ? 'تم التسجيل ✅' : 'لم أتأكد من التسجيل ⚠️ راجع الجدول قبل إعادة الإرسال') +
-          `\nعداد ${d.meter} | ${d.delegation} | ${LEAK_TYPES[d.leak].label}\n${d.place}` +
-          (d.usedDefault ? '\n(سُجّل الرقم الافتراضي)' : '') +
-          (res.ok ? '\n(طريقة: ' + res.mode + ')' : res.text ? '\n\nرد الصفحة: ' + res.text : '')
-      );
-    } catch (e) {
-      console.log('خطأ:', e.message); // لا نطبع محتوى الرسائل (السجل علني في مستودع عام)
-      await say(chatId, 'تعذّر التسجيل: ' + String(e.message).slice(0, 300) + '\nأعد إرسال الرسالة لاحقاً.');
-    }
+    const blocks = splitBlocks(text);
+    if (blocks.length > 1) await say(chatId, 'وصلت ' + blocks.length + ' رسائل، سأعالجها واحدة واحدة.');
+    for (const b of blocks) await handleBlock(chatId, b, seen);
   }
 }
 
-module.exports = { submitReport, validate, normPhone, normMeter, fillForm, findFormFrame, DELEGATIONS };
+module.exports = { parseStructured, splitBlocks, handleBlock, resolveDelegation, extractKm, submitReport, validate, normPhone, normMeter, fillForm, findFormFrame, DELEGATIONS };
 if (require.main === module) main().catch((e) => { console.error('فشل عام:', e.message); process.exit(1); });
